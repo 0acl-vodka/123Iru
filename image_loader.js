@@ -99,14 +99,14 @@ export const CHARACTERS = [
 const GITHUB_REPO = "LuoRenMu/EternalReturnResource";
 const GITHUB_TREE_CACHE_KEY = "er_github_tree_cache_v4";
 
-let githubBranch = "master";
+let githubBranch = "main";
 const githubImageMap = {}; // { [releaseId]: [url1, url2, ...] }
 
 function getDefaultSkinId(characterId) {
   return 1000000 + Number(characterId) * 1000;
 }
 
-export function buildDirectRawFallbacks(branch = "master") {
+export function buildDirectRawFallbacks(branch = "main") {
   const imageTypes = ["half", "mini", "round", "full"];
   CHARACTERS.forEach(char => {
     const cid = char.characterId;
@@ -116,7 +116,7 @@ export function buildDirectRawFallbacks(branch = "master") {
   });
 }
 
-function mapGitHubPathsToCharacters(treePaths, branch = "master") {
+function mapGitHubPathsToCharacters(treePaths, branch = "main") {
   const typeRank = { half: 1, mini: 2, round: 3, full: 4 };
   const imageTypes = ["half", "mini", "round", "full"];
 
@@ -194,7 +194,7 @@ export async function initGitHubImages(onComplete) {
 
   try {
     let treeData = null;
-    let branchUsed = "master";
+    let branchUsed = "main";
 
     // 1. 로컬 스토리지 캐시 확인 (24시간 유효)
     const cachedRaw = localStorage.getItem(GITHUB_TREE_CACHE_KEY);
@@ -202,13 +202,13 @@ export async function initGitHubImages(onComplete) {
       const cached = JSON.parse(cachedRaw);
       if (cached && Array.isArray(cached.paths) && Date.now() - cached.timestamp < 86400000) {
         treeData = cached.paths;
-        branchUsed = cached.branch || "master";
+        branchUsed = cached.branch || "main";
       }
     }
 
-    // 2. 캐시 미스 시 GitHub Trees API 호출 (master -> main 폴백)
+    // 2. 캐시 미스 시 GitHub Trees API 호출 (main -> main 폴백)
     if (!treeData) {
-      for (const branch of ["master", "main"]) {
+      for (const branch of ["main", "main"]) {
         const res = await fetch(`https://api.github.com/repos/${GITHUB_REPO}/git/trees/${branch}?recursive=1`);
         if (res.ok) {
           const json = await res.json();
@@ -242,13 +242,13 @@ export async function initGitHubImages(onComplete) {
         statusText.className = "truncate text-emerald-400 font-medium";
       }
     } else {
-      buildDirectRawFallbacks("master");
+      buildDirectRawFallbacks("main");
       if (statusDot) statusDot.className = "w-1.5 h-1.5 rounded-full bg-cyan-400";
       if (statusText) statusText.textContent = "GitHub Raw 직접 경로 사용";
     }
   } catch (err) {
     console.warn("GitHub API 조회 중 예외 발생, 직접 Raw 경로로 폴백합니다:", err);
-    buildDirectRawFallbacks("master");
+    buildDirectRawFallbacks("main");
     if (statusDot) statusDot.className = "w-1.5 h-1.5 rounded-full bg-cyan-400";
     if (statusText) statusText.textContent = "GitHub Raw 경로 활성";
   }
