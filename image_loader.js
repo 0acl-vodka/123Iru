@@ -97,16 +97,16 @@ export const CHARACTERS = [
 ];
 
 const GITHUB_REPO = "LuoRenMu/EternalReturnResource";
-const GITHUB_TREE_CACHE_KEY = "er_github_tree_cache_v4";
+const GITHUB_TREE_CACHE_KEY = "er_github_tree_cache_v5";
 
-let githubBranch = "main";
+let githubBranch = "master";
 const githubImageMap = {}; // { [releaseId]: [url1, url2, ...] }
 
 function getDefaultSkinId(characterId) {
   return 1000000 + Number(characterId) * 1000;
 }
 
-export function buildDirectRawFallbacks(branch = "main") {
+export function buildDirectRawFallbacks(branch = "master") {
   const imageTypes = ["half", "mini", "round", "full"];
   CHARACTERS.forEach(char => {
     const cid = char.characterId;
@@ -116,33 +116,47 @@ export function buildDirectRawFallbacks(branch = "main") {
   });
 }
 
-function mapGitHubPathsToCharacters(treePaths, branch = "main") {
+function mapGitHubPathsToCharacters(treePaths, branch = "master") {
   const typeRank = { half: 1, mini: 2, round: 3, full: 4 };
   const imageTypes = ["half", "mini", "round", "full"];
+
+  // /character/ 경로만 1회 선필터링 & 소문자 캐시
+  const charEntries = treePaths
+    .map(p => {
+      const clean = p.replace(/^\/+/, "");
+      return { clean, lower: "/" + clean.toLowerCase() };
+    })
+    .filter(item => item.lower.includes("/character/"));
+
+  let matchedTotal = 0;
 
   CHARACTERS.forEach(char => {
     const cid = char.characterId;
     const defaultSkin = String(getDefaultSkinId(cid));
     const dirToken = `/character/${cid}/`;
 
-    const matched = treePaths
-      .filter(p => ("/" + p.toLowerCase().replace(/^\/+/, "")).includes(dirToken))
+    const matchedItems = charEntries.filter(item => item.lower.includes(dirToken));
+    if (matchedItems.length > 0) matchedTotal++;
+
+    const matched = matchedItems
       .sort((a, b) => {
-        const aDefault = a.includes(defaultSkin) ? 0 : 1;
-        const bDefault = b.includes(defaultSkin) ? 0 : 1;
+        const aDefault = a.clean.includes(defaultSkin) ? 0 : 1;
+        const bDefault = b.clean.includes(defaultSkin) ? 0 : 1;
         if (aDefault !== bDefault) return aDefault - bDefault;
 
-        const aType = Object.keys(typeRank).find(t => a.toLowerCase().includes(`/${t}/`)) || "z";
-        const bType = Object.keys(typeRank).find(t => b.toLowerCase().includes(`/${t}/`)) || "z";
+        const aType = Object.keys(typeRank).find(t => a.lower.includes(`/${t}/`)) || "z";
+        const bType = Object.keys(typeRank).find(t => b.lower.includes(`/${t}/`)) || "z";
         return (typeRank[aType] || 9) - (typeRank[bType] || 9);
       })
-      .map(p => `https://raw.githubusercontent.com/${GITHUB_REPO}/${branch}/${p.replace(/^\/+/, "")}`);
+      .map(item => `https://raw.githubusercontent.com/${GITHUB_REPO}/${branch}/${item.clean}`);
 
     const base = `https://raw.githubusercontent.com/${GITHUB_REPO}/${branch}/resources/images/character/${cid}`;
     const directDefaults = imageTypes.map(type => `${base}/${type}/${defaultSkin}.png`);
 
     githubImageMap[char.id] = Array.from(new Set([...matched, ...directDefaults]));
   });
+
+  return matchedTotal;
 }
 
 export function buildMonogramDataURI(char) {
@@ -191,10 +205,11 @@ export function getGitHubBranch() {
 export async function initGitHubImages(onComplete) {
   const statusDot = document.getElementById("gh-status-dot");
   const statusText = document.getElementById("gh-status-text");
+  const beforeKey = CHARACTERS.map(c => githubImageMap[c.id]?.[0] || "").join("|");
 
   try {
     let treeData = null;
-    let branchUsed = "main";
+    let branchUsed = "master";
 
     // 1. 로컬 스토리지 캐시 확인 (24시간 유효)
     const cachedRaw = localStorage.getItem(GITHUB_TREE_CACHE_KEY);
@@ -202,13 +217,13 @@ export async function initGitHubImages(onComplete) {
       const cached = JSON.parse(cachedRaw);
       if (cached && Array.isArray(cached.paths) && Date.now() - cached.timestamp < 86400000) {
         treeData = cached.paths;
-        branchUsed = cached.branch || "main";
+        branchUsed = cached.branch || "master";
       }
     }
 
-    // 2. 캐시 미스 시 GitHub Trees API 호출 (main -> main 폴백)
+    // 2. 캐시 미스 시 GitHub Trees API 호출 (master -> main 폴백)
     if (!treeData) {
-      for (const branch of ["main", "main"]) {
+      for (const branch of ["master", "main"]) {
         const res = await fetch(`https://api.github.com/repos/${GITHUB_REPO}/git/trees/${branch}?recursive=1`);
         if (res.ok) {
           const json = await res.json();
@@ -231,29 +246,27 @@ export async function initGitHubImages(onComplete) {
     githubBranch = branchUsed;
 
     if (treeData && treeData.length > 0) {
-      mapGitHubPathsToCharacters(treeData, branchUsed);
-      const matchedTotal = CHARACTERS.filter(char => {
-        const dirToken = `/character/${char.characterId}/`;
-        return treeData.some(p => ("/" + p.toLowerCase().replace(/^\/+/, "")).includes(dirToken));
-      }).length;
+      const matchedTotal = mapGitHubPathsToCharacters(treeData, branchUsed);
       if (statusDot) statusDot.className = "w-1.5 h-1.5 rounded-full bg-emerald-400";
       if (statusText) {
         statusText.textContent = `GitHub 이미지 연결됨 (${matchedTotal}/${CHARACTERS.length})`;
         statusText.className = "truncate text-emerald-400 font-medium";
       }
     } else {
-      buildDirectRawFallbacks("main");
+      buildDirectRawFallbacks("master");
       if (statusDot) statusDot.className = "w-1.5 h-1.5 rounded-full bg-cyan-400";
       if (statusText) statusText.textContent = "GitHub Raw 직접 경로 사용";
     }
   } catch (err) {
     console.warn("GitHub API 조회 중 예외 발생, 직접 Raw 경로로 폴백합니다:", err);
-    buildDirectRawFallbacks("main");
+    buildDirectRawFallbacks("master");
     if (statusDot) statusDot.className = "w-1.5 h-1.5 rounded-full bg-cyan-400";
     if (statusText) statusText.textContent = "GitHub Raw 경로 활성";
   }
 
-  if (typeof onComplete === "function") {
+  // 대표 이미지 경로가 실제로 달라진 경우에만 재렌더링 (로딩 중 깜빡임·재요청 방지)
+  const afterKey = CHARACTERS.map(c => githubImageMap[c.id]?.[0] || "").join("|");
+  if (beforeKey !== afterKey && typeof onComplete === "function") {
     onComplete();
   }
 }
