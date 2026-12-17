@@ -1,0 +1,115 @@
+body {
+  background-color: #0b0f19;
+  color: #f1f5f9;
+  background-image:
+    radial-gradient(circle at 12% 10%, rgba(0, 245, 212, 0.06) 0%, transparent 32%),
+    radial-gradient(circle at 88% 18%, rgba(155, 93, 229, 0.07) 0%, transparent 36%);
+  min-height: 100vh;
+}
+
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+::-webkit-scrollbar-track {
+  background: #0b0f19;
+}
+::-webkit-scrollbar-thumb {
+  background: #1e293b;
+  border-radius: 9999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: #334155;
+}
+
+/* 랜덤 룰렛 스캔 중 하이라이트 */
+.roulette-scanning {
+  transform: scale(1.06) translateY(-4px);
+  z-index: 20;
+  box-shadow: 0 0 0 3px #00bbf9, 0 0 26px rgba(0, 187, 249, 0.8);
+  filter: grayscale(0%) brightness(1.18) !important;
+  transition: all 0.07s ease-out;
+}
+
+/* 최종 선택된 실험체 카드: 회전하는 다중 네온 그라데이션 테두리 */
+@property --border-angle {
+  syntax: "<angle>";
+  inherits: true;
+  initial-value: 0turn;
+}
+
+@keyframes spinGradientBorder {
+  to {
+    --border-angle: 1turn;
+  }
+}
+
+@keyframes winnerPulseGlow {
+  0%, 100% {
+    box-shadow:
+      0 0 18px rgba(0, 245, 212, 0.65),
+      0 0 34px rgba(155, 93, 229, 0.6),
+      0 0 50px rgba(241, 91, 181, 0.45);
+  }
+  50% {
+    box-shadow:
+      0 0 28px rgba(0, 245, 212, 0.95),
+      0 0 52px rgba(155, 93, 229, 0.85),
+      0 0 74px rgba(241, 91, 181, 0.7);
+  }
+}
+
+.random-winner-card {
+  position: relative;
+  z-index: 30;
+  border: 3.5px solid transparent !important;
+  background-image:
+    linear-gradient(#131a2a, #131a2a),
+    conic-gradient(
+      from var(--border-angle),
+      #00f5d4,
+      #00bbf9,
+      #9b5de5,
+      #f15bb5,
+      #fee440,
+      #00f5d4
+    );
+  background-origin: border-box;
+  background-clip: padding-box, border-box;
+  animation:
+    spinGradientBorder 2s linear infinite,
+    winnerPulseGlow 1.7s ease-in-out infinite;
+  transform: scale(1.05) translateY(-4px);
+}
+
+@supports not (background: paint(something)) {
+  .random-winner-card::before {
+    content: "";
+    position: absolute;
+    inset: -3.5px;
+    border-radius: inherit;
+    padding: 3.5px;
+    background: linear-gradient(135deg, #00f5d4, #00bbf9, #9b5de5, #f15bb5, #fee440);
+    background-size: 300% 300%;
+    animation: fallbackGradientMove 2.2s ease infinite;
+    -webkit-mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
+    -webkit-mask-composite: xor;
+    mask-composite: exclude;
+    pointer-events: none;
+  }
+}
+
+@keyframes fallbackGradientMove {
+  0% { background-position: 0% 50%; }
+  50% { background-position: 100% 50%; }
+  100% { background-position: 0% 50%; }
+}
+
+@keyframes slideDownFade {
+  0% { opacity: 0; transform: translate(-50%, -14px); }
+  100% { opacity: 1; transform: translate(-50%, 0); }
+}
+
+.toast-enter {
+  animation: slideDownFade 0.25s ease-out forwards;
+}
