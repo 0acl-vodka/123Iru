@@ -1,14 +1,7 @@
 /* ==========================================================================
- * [script.js] Firebase Firestore + 로컬 DB 계층, 상태 관리, 렌더링 & 이벤트
+ * [script.js] Firestore REST API + 로컬 DB 계층, 상태 관리, 렌더링 & 이벤트
+ * (WebChannel Listen/channel 차단 회피 · SDK CDN 로딩 제거)
  * ========================================================================== */
-import { initializeApp } from "https://www.gstatic.com/firebasejs/13.5.1/firebase-app.js";
-import {
-  getFirestore,
-  doc,
-  getDoc,
-  setDoc
-} from "https://www.gstatic.com/firebasejs/13.5.1/firebase-firestore.js";
-
 import {
   CHARACTERS,
   buildDirectRawFallbacks,
@@ -30,23 +23,24 @@ const firebaseConfig = {
   measurementId: "G-X6XMVWQ20H"
 };
 
-const isFirebaseConfigured = Boolean(
+const isFirestoreEnabled = Boolean(
   firebaseConfig.apiKey &&
   firebaseConfig.projectId &&
   !firebaseConfig.apiKey.startsWith("여기에_") &&
   !firebaseConfig.projectId.startsWith("여기에_")
 );
 
-const firestore = isFirebaseConfigured
-  ? getFirestore(initializeApp(firebaseConfig))
-  : null;
-
 const COLLECTION_NAME = "player_records";
 const PLAYED_LIST_FILE = "./played_list.json";
+const FIRESTORE_TIMEOUT_MS = 8000;
 
 /* ==========================================================================
- * 2. DB 계층 (Firestore 우선 + IndexedDB / localStorage 캐시 + played_list.json 시드)
+ * 2. DB 계층 (로컬 즉시 조회 + Firestore REST API 백그라운드 동기화)
  * ========================================================================== */
+function normalizeKey(nickname) {
+  return (nickname || "default").trim().toLowerCase();
+}
+
 const RankDB = (() => {
   const DB_NAME = "EternalReturnRankDB";
   const DB_VERSION = 1;
@@ -78,13 +72,17 @@ const RankDB = (() => {
     return dbPromise;
   }
 
-  function normalizeKey(nickname) {
-    return (nickname || "default").trim().toLowerCase();
-  }
-
   // Firestore 문서 ID에는 '/' 문자를 사용할 수 없으므로 치환
   function normalizeDocId(nickname) {
     return normalizeKey(nickname).replace(/\//g, "_");
+  }
+
+  function getFirestoreDocUrl(nickname) {
+    const projectId = encodeURIComponent(firebaseConfig.projectId);
+    const collection = encodeURIComponent(COLLECTION_NAME);
+    const docId = encodeURIComponent(normalizeDocId(nickname));
+    const apiKey = encodeURIComponent(firebaseConfig.apiKey);
+    return `https://firestore.googleapis.com/v1/projects/${projectId}/databases/(default)/documents/${collection}/${docId}?key=${apiKey}`;
   }
 
   function sanitizeUsedIds(rawIds) {
@@ -97,6 +95,68 @@ const RankDB = (() => {
       }
     });
     return Array.from(validSet).sort((a, b) => a - b);
+  }
+
+  function toFirestorePayload(record) {
+    const idValues = (Array.isArray(record.usedIds) ? record.usedIds : []).map(id => ({
+      integerValue: String(id)
+    }));
+    return {
+      fields: {
+        key: { stringValue: String(record.key) },
+        nickname: { stringValue: String(record.nickname) },
+        usedIds: {
+          arrayValue: idValues.length > 0 ? { values: idValues } : {}
+        },
+        lastUpdated: record.lastUpdated
+          ? { stringValue: String(record.lastUpdated) }
+          : { nullValue: null }
+      }
+    };
+  }
+
+  function fromFirestoreDoc(docJson, fallbackNickname) {
+    const f = (docJson && docJson.fields) || {};
+    const rawValues =
+      f.usedIds && f.usedIds.arrayValue && Array.isArray(f.usedIds.arrayValue.values)
+        ? f.usedIds.arrayValue.values
+        : [];
+    const rawIds = rawValues.map(v => Number(v.integerValue ?? v.doubleValue ?? v.stringValue));
+    const trimmed = fallbackNickname.trim();
+    return {
+      key: (f.key && f.key.stringValue) || normalizeKey(trimmed),
+      nickname: (f.nickname && f.nickname.stringValue) || trimmed,
+      usedIds: sanitizeUsedIds(rawIds),
+      lastUpdated: (f.lastUpdated && f.lastUpdated.stringValue) || null
+    };
+  }
+
+  async function fetchWithTimeout(url, options = {}, ms = FIRESTORE_TIMEOUT_MS) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), ms);
+    try {
+      return await fetch(url, {
+        ...options,
+        credentials: "omit",
+        signal: controller.signal
+      });
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async function parseFirestoreError(res) {
+    try {
+      const json = await res.json();
+      const err = json && json.error;
+      return {
+        code: (err && err.code) || res.status,
+        status: (err && err.status) || "",
+        message: (err && err.message) || res.statusText || `HTTP ${res.status}`
+      };
+    } catch (e) {
+      return { code: res.status, status: "", message: res.statusText || `HTTP ${res.status}` };
+    }
   }
 
   function readLocalFallback(key) {
@@ -174,58 +234,12 @@ const RankDB = (() => {
     }
     return null;
   }
-function withTimeout(promise, ms = 2500) {
-    let timer;
-    const timeout = new Promise((_, reject) => {
-      timer = setTimeout(() => reject(new Error("FIRESTORE_TIMEOUT")), ms);
-    });
-    return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
-  }
 
-  async function fetchFromFirestore(nickname) {
-    if (!firestore) return { status: "unconfigured", data: null };
-    try {
-      const docId = normalizeDocId(nickname);
-      const snap = await withTimeout(getDoc(doc(firestore, COLLECTION_NAME, docId)));
-      return snap.exists()
-        ? { status: "found", data: snap.data() }
-        : { status: "not_found", data: null };
-    } catch (err) {
-      console.warn("Firestore 조회 실패(로컬 캐시로 폴백):", err);
-      return { status: "error", data: null };
-    }
-  }
-
-  async function saveToFirestore(record) {
-    if (!firestore) return "unconfigured";
-    try {
-      const docId = normalizeDocId(record.nickname);
-      await withTimeout(setDoc(doc(firestore, COLLECTION_NAME, docId), record));
-      return "cloud";
-    } catch (err) {
-      console.warn("Firestore 저장 실패(로컬 캐시에만 반영됨):", err);
-      return "error";
-    }
-  }
-
-  async function getRecord(nickname) {
+  // 로컬 캐시(IndexedDB -> localStorage) -> ./played_list.json 즉시 조회
+  async function getLocalRecord(nickname) {
     const trimmed = nickname.trim();
     const key = normalizeKey(trimmed);
 
-    // 1) Firestore 우선 조회
-    const remote = await fetchFromFirestore(trimmed);
-    if (remote.status === "found" && remote.data) {
-      const record = {
-        key,
-        nickname: remote.data.nickname || trimmed,
-        usedIds: sanitizeUsedIds(remote.data.usedIds),
-        lastUpdated: remote.data.lastUpdated || null
-      };
-      await saveLocalCache(record);
-      return { record, syncStatus: "cloud" };
-    }
-
-    // 2) 로컬 캐시(IndexedDB -> localStorage) 조회
     const localRec = await readLocalCache(key);
     if (localRec) {
       return {
@@ -235,11 +249,10 @@ function withTimeout(promise, ms = 2500) {
           usedIds: sanitizeUsedIds(localRec.usedIds),
           lastUpdated: localRec.lastUpdated || null
         },
-        syncStatus: remote.status === "error" ? "error" : "local"
+        source: "local"
       };
     }
 
-    // 3) ./played_list.json 초기 시드 조회
     const seed = await fetchStaticSeed(trimmed);
     if (seed && Array.isArray(seed.usedIds)) {
       const validIds = sanitizeUsedIds(seed.usedIds);
@@ -251,10 +264,7 @@ function withTimeout(promise, ms = 2500) {
           lastUpdated: seed.lastUpdated || null
         };
         await saveLocalCache(record);
-        return {
-          record,
-          syncStatus: remote.status === "error" ? "error" : "local"
-        };
+        return { record, source: "seed" };
       }
     }
 
@@ -265,32 +275,89 @@ function withTimeout(promise, ms = 2500) {
         usedIds: [],
         lastUpdated: null
       },
-      syncStatus: remote.status === "error" ? "error" : "local"
+      source: "empty"
     };
   }
 
-  async function saveRecord(nickname, usedIdsSet) {
+  async function fetchFromFirestore(nickname) {
+    if (!isFirestoreEnabled) return { status: "unconfigured", data: null };
+    try {
+      const res = await fetchWithTimeout(getFirestoreDocUrl(nickname), {
+        method: "GET"
+      });
+      if (res.status === 404) {
+        const info = await parseFirestoreError(res);
+        if (/database .* does not exist/i.test(info.message)) {
+          console.error("Firestore DB 미생성:", info.message);
+          return { status: "error", data: null };
+        }
+        return { status: "not_found", data: null };
+      }
+      if (!res.ok) {
+        const info = await parseFirestoreError(res);
+        console.warn(`Firestore 조회 실패 (HTTP ${info.code} ${info.status}):`, info.message);
+        return { status: "error", data: null };
+      }
+      const docJson = await res.json();
+      return { status: "found", data: fromFirestoreDoc(docJson, nickname) };
+    } catch (err) {
+      const isAbort = err && err.name === "AbortError";
+      console.warn(
+        isAbort ? "Firestore 조회 타임아웃(로컬 캐시 유지):" : "Firestore 조회 실패(로컬 캐시 유지):",
+        err
+      );
+      return { status: "error", data: null };
+    }
+  }
+
+  async function saveToFirestore(record) {
+    if (!isFirestoreEnabled) return "unconfigured";
+    try {
+      const res = await fetchWithTimeout(getFirestoreDocUrl(record.nickname), {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(toFirestorePayload(record))
+      });
+      if (!res.ok) {
+        const info = await parseFirestoreError(res);
+        console.warn(`Firestore 저장 실패 (HTTP ${info.code} ${info.status}):`, info.message);
+        return "error";
+      }
+      return "cloud";
+    } catch (err) {
+      const isAbort = err && err.name === "AbortError";
+      console.warn(
+        isAbort ? "Firestore 저장 타임아웃(로컬 캐시에만 반영됨):" : "Firestore 저장 실패(로컬 캐시에만 반영됨):",
+        err
+      );
+      return "error";
+    }
+  }
+
+  function buildRecord(nickname, usedIdsSet) {
     const trimmed = nickname.trim();
     const key = normalizeKey(trimmed);
-    const record = {
+    return {
       key,
       nickname: trimmed,
       usedIds: sanitizeUsedIds(Array.from(usedIdsSet)),
       lastUpdated: new Date().toISOString()
     };
-
-    // 로컬 캐시에 먼저 즉시 저장
-    await saveLocalCache(record);
-
-    // Firestore 동기화 시도
-    const fbStatus = await saveToFirestore(record);
-    return {
-      record,
-      syncStatus: fbStatus === "unconfigured" ? "local" : fbStatus
-    };
   }
 
-  return { getRecord, saveRecord };
+  async function saveLocalRecord(record) {
+    await saveLocalCache(record);
+  }
+
+  return {
+    getLocalRecord,
+    fetchFromFirestore,
+    saveToFirestore,
+    saveLocalCache,
+    saveLocalRecord,
+    buildRecord,
+    sanitizeUsedIds
+  };
 })();
 
 /* ==========================================================================
@@ -305,8 +372,15 @@ const state = {
   winnerId: null,
   isRolling: false,
   lastUpdated: null,
-  syncStatus: "local"   // 'cloud' | 'local' | 'error'
+  syncStatus: "local"   // 'cloud' | 'syncing' | 'local' | 'error'
 };
+
+// 재렌더링·필터·보기 전환 시 이미 로드된 이미지 URL을 유지해 재요청·깜빡임 방지
+const loadedImageUrlCache = new Map(); // { [charId]: { src, idx } }
+
+// 비동기 응답 역전(레이스 컨디션) 방지용 시퀀스
+let dbRequestSeq = 0;
+const mutationSeqByKey = new Map();
 
 function hideWinnerBanner() {
   const banner = document.getElementById("winner-banner");
@@ -344,19 +418,91 @@ function showToast(message, type = "info") {
   }, 3000);
 }
 
-async function loadFromDatabase(nickname) {
-  const { record, syncStatus } = await RankDB.getRecord(nickname);
-  state.nickname = record.nickname || nickname;
-  state.usedIds = new Set(Array.isArray(record.usedIds) ? record.usedIds : []);
-  state.lastUpdated = record.lastUpdated ? new Date(record.lastUpdated) : null;
-  state.syncStatus = syncStatus;
+/**
+ * 1) 로컬 캐시/played_list.json을 먼저 즉시 반영하고 renderAll() 호출
+ * 2) Firestore REST API는 백그라운드로 조회 (waitForCloud=true면 완료까지 대기)
+ */
+async function loadFromDatabase(nickname, { waitForCloud = false } = {}) {
+  const trimmed = nickname.trim();
+  const key = normalizeKey(trimmed);
+  const reqSeq = ++dbRequestSeq;
+  const startMutationSeq = mutationSeqByKey.get(key) || 0;
+
+  // 1) 로컬 데이터 즉시 표시
+  const { record: localRecord } = await RankDB.getLocalRecord(trimmed);
+  if (reqSeq !== dbRequestSeq) return;
+
+  if ((mutationSeqByKey.get(key) || 0) === startMutationSeq) {
+    state.nickname = localRecord.nickname || trimmed;
+    state.usedIds = new Set(Array.isArray(localRecord.usedIds) ? localRecord.usedIds : []);
+    state.lastUpdated = localRecord.lastUpdated ? new Date(localRecord.lastUpdated) : null;
+    state.syncStatus = isFirestoreEnabled ? "syncing" : "local";
+    renderAll();
+  }
+
+  if (!isFirestoreEnabled) return;
+
+  // 2) Firestore 백그라운드 동기화
+  const syncTask = (async () => {
+    const remote = await RankDB.fetchFromFirestore(trimmed);
+    if (reqSeq !== dbRequestSeq) return;
+    if ((mutationSeqByKey.get(key) || 0) !== startMutationSeq) return;
+
+    if (remote.status === "found" && remote.data) {
+      const remoteRecord = remote.data;
+      await RankDB.saveLocalCache(remoteRecord);
+      if (reqSeq !== dbRequestSeq || (mutationSeqByKey.get(key) || 0) !== startMutationSeq) return;
+
+      const curIds = RankDB.sanitizeUsedIds(Array.from(state.usedIds));
+      const sameIds =
+        curIds.length === remoteRecord.usedIds.length &&
+        curIds.every((id, i) => id === remoteRecord.usedIds[i]);
+      const sameNick = state.nickname === remoteRecord.nickname;
+
+      state.nickname = remoteRecord.nickname;
+      state.usedIds = new Set(remoteRecord.usedIds);
+      state.lastUpdated = remoteRecord.lastUpdated ? new Date(remoteRecord.lastUpdated) : null;
+      state.syncStatus = "cloud";
+
+      if (!sameIds || !sameNick) {
+        renderAll();
+      } else {
+        updateSummaryUI();
+      }
+      return;
+    }
+
+    state.syncStatus = remote.status === "error" ? "error" : "local";
+    updateSummaryUI();
+  })();
+
+  if (waitForCloud) {
+    await syncTask;
+  }
 }
 
 async function persistToDatabase() {
-  const { record, syncStatus } = await RankDB.saveRecord(state.nickname, state.usedIds);
-  state.lastUpdated = record.lastUpdated ? new Date(record.lastUpdated) : new Date();
-  state.syncStatus = syncStatus;
-  return syncStatus;
+  const record = RankDB.buildRecord(state.nickname, state.usedIds);
+  const key = record.key;
+  const saveSeq = (mutationSeqByKey.get(key) || 0) + 1;
+  mutationSeqByKey.set(key, saveSeq);
+
+  state.lastUpdated = new Date(record.lastUpdated);
+  if (isFirestoreEnabled) {
+    state.syncStatus = "syncing";
+  }
+
+  // 로컬 캐시 즉시 저장
+  await RankDB.saveLocalRecord(record);
+
+  // Firestore REST API 저장 시도
+  const fbStatus = await RankDB.saveToFirestore(record);
+  const finalStatus = fbStatus === "unconfigured" ? "local" : fbStatus;
+
+  if (normalizeKey(state.nickname) === key && mutationSeqByKey.get(key) === saveSeq) {
+    state.syncStatus = finalStatus;
+  }
+  return finalStatus;
 }
 
 /* ==========================================================================
@@ -377,12 +523,13 @@ async function handleManualDbRefresh() {
   if (rawNick !== state.nickname) {
     state.winnerId = null;
     hideWinnerBanner();
-    await loadFromDatabase(rawNick);
+    await loadFromDatabase(rawNick, { waitForCloud: true });
+    renderAll();
   } else {
     await persistToDatabase();
+    updateSummaryUI();
   }
 
-  renderAll();
   setTimeout(() => refreshIcon.classList.remove("animate-spin"), 350);
 
   if (state.syncStatus === "error") {
@@ -408,7 +555,7 @@ async function toggleCharacter(charId) {
 
   renderAll();
   const syncStatus = await persistToDatabase();
-  renderAll();
+  updateSummaryUI();
 
   const statusText = willUse ? "사용함" : "미사용";
   if (syncStatus === "error") {
@@ -501,6 +648,9 @@ function updateSummaryUI() {
   } else if (state.syncStatus === "cloud") {
     syncBadge.textContent = "FB 연결됨";
     syncBadge.className = "shrink-0 px-1.5 py-0.5 rounded text-[10px] font-bold bg-emerald-500/15 text-emerald-300 border border-emerald-500/35";
+  } else if (state.syncStatus === "syncing") {
+    syncBadge.textContent = "FB 확인 중";
+    syncBadge.className = "shrink-0 px-1.5 py-0.5 rounded text-[10px] font-bold bg-cyan-500/15 text-cyan-300 border border-cyan-500/35";
   } else if (state.lastUpdated) {
     syncBadge.textContent = "로컬 저장됨";
     syncBadge.className = "shrink-0 px-1.5 py-0.5 rounded text-[10px] font-bold bg-emerald-500/15 text-emerald-300 border border-emerald-500/35";
@@ -544,8 +694,24 @@ function getFilteredCharacters() {
   });
 }
 
+function snapshotLoadedImages() {
+  document
+    .querySelectorAll("#grid-container [data-char-id] img, #list-tbody [data-char-id] img")
+    .forEach(img => {
+      const holder = img.closest("[data-char-id]");
+      const src = img.currentSrc || img.src || "";
+      if (holder && img.complete && img.naturalWidth > 0 && src && !src.startsWith("data:")) {
+        loadedImageUrlCache.set(Number(holder.dataset.charId), {
+          src,
+          idx: img.dataset.idx || "0"
+        });
+      }
+    });
+}
+
 function renderAll() {
   updateSummaryUI();
+  snapshotLoadedImages();
 
   const filtered = getFilteredCharacters();
   const gridEl = document.getElementById("grid-container");
@@ -561,17 +727,6 @@ function renderAll() {
   }
 
   emptyEl.classList.add("hidden");
-	const cachedSrc = new Map();
-	  document
-		.querySelectorAll("#grid-container [data-char-id] img, #list-tbody [data-char-id] img")
-		.forEach(img => {
-		  const holder = img.closest("[data-char-id]");
-		  const src = img.currentSrc || img.src || "";
-		  if (holder && img.complete && img.naturalWidth > 0 && src && !src.startsWith("data:")) {
-			cachedSrc.set(Number(holder.dataset.charId), src);
-		  }
-		});
-
 
   if (state.viewMode === "grid") {
     gridEl.classList.remove("hidden");
@@ -580,7 +735,9 @@ function renderAll() {
     gridEl.innerHTML = filtered.map(char => {
       const isUsed = state.usedIds.has(char.id);
       const isWinner = state.winnerId === char.id;
-      const primarySrc = cachedSrc.get(char.id) || getPrimaryImageSrc(char);
+      const cached = loadedImageUrlCache.get(char.id);
+      const primarySrc = cached ? cached.src : getPrimaryImageSrc(char);
+      const primaryIdx = cached ? cached.idx : "0";
 
       let cardClass = "group relative rounded-2xl overflow-hidden transition-all duration-200 cursor-pointer select-none flex flex-col ";
       if (isWinner) {
@@ -622,7 +779,7 @@ function renderAll() {
           <div class="relative aspect-[16/17] w-full overflow-hidden bg-slate-950">
             <img
               src="${primarySrc}"
-              data-idx="0"
+              data-idx="${primaryIdx}"
               alt="${char.name}"
               loading="lazy"
               onerror="handleCharacterImgError(this, ${char.id})"
@@ -653,7 +810,9 @@ function renderAll() {
     tbodyEl.innerHTML = filtered.map(char => {
       const isUsed = state.usedIds.has(char.id);
       const isWinner = state.winnerId === char.id;
-      const primarySrc = cachedSrc.get(char.id) || getPrimaryImageSrc(char);
+      const cached = loadedImageUrlCache.get(char.id);
+      const primarySrc = cached ? cached.src : getPrimaryImageSrc(char);
+      const primaryIdx = cached ? cached.idx : "0";
 
       return `
         <tr
@@ -674,7 +833,7 @@ function renderAll() {
             <div class="flex items-center gap-3">
               <img
                 src="${primarySrc}"
-                data-idx="0"
+                data-idx="${primaryIdx}"
                 alt="${char.name}"
                 loading="lazy"
                 onerror="handleCharacterImgError(this, ${char.id})"
@@ -740,8 +899,7 @@ function bindEvents() {
       if (!val) return;
       state.winnerId = null;
       hideWinnerBanner();
-      await loadFromDatabase(val);
-      renderAll();
+      await loadFromDatabase(val, { waitForCloud: true });
       const srcLabel = state.syncStatus === "cloud" ? "Firebase" : "로컬 DB";
       showToast(`'${state.nickname}' ${srcLabel} 프로필을 불러왔습니다. (사용함 ${state.usedIds.size}명)`, "info");
     }
@@ -753,7 +911,7 @@ function bindEvents() {
     onToast: showToast,
     onApply: async ({ ids, mode, inputNickname }) => {
       if (inputNickname && inputNickname !== state.nickname) {
-        await loadFromDatabase(inputNickname);
+        await loadFromDatabase(inputNickname, { waitForCloud: true });
       }
 
       if (mode === "merge") {
@@ -764,8 +922,9 @@ function bindEvents() {
 
       state.winnerId = null;
       hideWinnerBanner();
-      const syncStatus = await persistToDatabase();
       renderAll();
+      const syncStatus = await persistToDatabase();
+      updateSummaryUI();
 
       if (syncStatus === "error") {
         showToast(`붙여넣기 ${ids.length}명 반영 (로컬 저장 · Firebase 실패)`, "warning");
@@ -840,10 +999,9 @@ async function init() {
   bindEvents();
   renderAll();
 
-  await Promise.all([
-    loadFromDatabase(state.nickname).then(() => renderAll()),
-    initGitHubImages(() => renderAll())
-  ]);
+  // 이미지 트리 조회와 로컬/클라우드 DB 조회를 대기 없이 병렬 실행
+  initGitHubImages(() => renderAll());
+  await loadFromDatabase(state.nickname, { waitForCloud: false });
 }
 
 if (document.readyState === "loading") {
