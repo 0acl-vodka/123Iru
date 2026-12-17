@@ -174,12 +174,19 @@ const RankDB = (() => {
     }
     return null;
   }
+function withTimeout(promise, ms = 2500) {
+    let timer;
+    const timeout = new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error("FIRESTORE_TIMEOUT")), ms);
+    });
+    return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+  }
 
   async function fetchFromFirestore(nickname) {
     if (!firestore) return { status: "unconfigured", data: null };
     try {
       const docId = normalizeDocId(nickname);
-      const snap = await getDoc(doc(firestore, COLLECTION_NAME, docId));
+      const snap = await withTimeout(getDoc(doc(firestore, COLLECTION_NAME, docId)));
       return snap.exists()
         ? { status: "found", data: snap.data() }
         : { status: "not_found", data: null };
@@ -193,7 +200,7 @@ const RankDB = (() => {
     if (!firestore) return "unconfigured";
     try {
       const docId = normalizeDocId(record.nickname);
-      await setDoc(doc(firestore, COLLECTION_NAME, docId), record);
+      await withTimeout(setDoc(doc(firestore, COLLECTION_NAME, docId), record));
       return "cloud";
     } catch (err) {
       console.warn("Firestore 저장 실패(로컬 캐시에만 반영됨):", err);
@@ -554,6 +561,17 @@ function renderAll() {
   }
 
   emptyEl.classList.add("hidden");
+	const cachedSrc = new Map();
+	  document
+		.querySelectorAll("#grid-container [data-char-id] img, #list-tbody [data-char-id] img")
+		.forEach(img => {
+		  const holder = img.closest("[data-char-id]");
+		  const src = img.currentSrc || img.src || "";
+		  if (holder && img.complete && img.naturalWidth > 0 && src && !src.startsWith("data:")) {
+			cachedSrc.set(Number(holder.dataset.charId), src);
+		  }
+		});
+
 
   if (state.viewMode === "grid") {
     gridEl.classList.remove("hidden");
@@ -562,7 +580,7 @@ function renderAll() {
     gridEl.innerHTML = filtered.map(char => {
       const isUsed = state.usedIds.has(char.id);
       const isWinner = state.winnerId === char.id;
-      const primarySrc = getPrimaryImageSrc(char);
+      const primarySrc = cachedSrc.get(char.id) || getPrimaryImageSrc(char);
 
       let cardClass = "group relative rounded-2xl overflow-hidden transition-all duration-200 cursor-pointer select-none flex flex-col ";
       if (isWinner) {
@@ -635,7 +653,7 @@ function renderAll() {
     tbodyEl.innerHTML = filtered.map(char => {
       const isUsed = state.usedIds.has(char.id);
       const isWinner = state.winnerId === char.id;
-      const primarySrc = getPrimaryImageSrc(char);
+      const primarySrc = cachedSrc.get(char.id) || getPrimaryImageSrc(char);
 
       return `
         <tr
@@ -819,13 +837,13 @@ function bindEvents() {
 
 async function init() {
   buildDirectRawFallbacks("master");
-  renderAll();
   bindEvents();
-
-  await loadFromDatabase(state.nickname);
   renderAll();
 
-  initGitHubImages(() => renderAll());
+  await Promise.all([
+    loadFromDatabase(state.nickname).then(() => renderAll()),
+    initGitHubImages(() => renderAll())
+  ]);
 }
 
 if (document.readyState === "loading") {
