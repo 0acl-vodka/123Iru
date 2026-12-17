@@ -20,15 +20,15 @@ import { initDataPasteModal } from "./data_paste.js";
 /* ==========================================================================
  * 1. Firebase 설정 (본인 프로젝트 값으로 교체)
  * ========================================================================== */
-  const firebaseConfig = {
-    apiKey: "AIzaSyDwfuIY6DpGoVPRbRD1E5zkcdPz26TSMNA",
-    authDomain: "iru-6ba7f.firebaseapp.com",
-    projectId: "iru-6ba7f",
-    storageBucket: "iru-6ba7f.firebasestorage.app",
-    messagingSenderId: "240593414113",
-    appId: "1:240593414113:web:9fd0c157a91d59449b54a0",
-    measurementId: "G-X6XMVWQ20H"
-  };
+const firebaseConfig = {
+  apiKey: "AIzaSyDwfuIY6DpGoVPRbRD1E5zkcdPz26TSMNA",
+  authDomain: "iru-6ba7f.firebaseapp.com",
+  projectId: "iru-6ba7f",
+  storageBucket: "iru-6ba7f.firebasestorage.app",
+  messagingSenderId: "240593414113",
+  appId: "1:240593414113:web:9fd0c157a91d59449b54a0",
+  measurementId: "G-X6XMVWQ20H"
+};
 
 const isFirebaseConfigured = Boolean(
   firebaseConfig.apiKey &&
